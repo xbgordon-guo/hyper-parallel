@@ -16,6 +16,7 @@
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from threading import RLock
 from typing import Any, Optional
@@ -68,6 +69,14 @@ class _DumpState:
         self.samples = []
         self.observed_kv = []
         self.training_deterministic = None
+        config_stat = os.stat(config_path)
+        logger.warning(
+            "SFA dump config %s -> %s (mtime=%s size=%s pid=%s rank=%s): dump_path=%s ranks=%s steps=%s "
+            "kv_lengths=%s max_samples=%s call_indices=%s",
+            config_path, Path(config_path).resolve(),
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(config_stat.st_mtime)), config_stat.st_size,
+            os.getpid(), self.rank, dump_path, sorted(self.ranks), sorted(self.steps),
+            sorted(self.kv_lengths), self.max_samples, sorted(self.call_indices))
 
     def set_step(self, step: Optional[int]) -> None:
         if self.samples:
