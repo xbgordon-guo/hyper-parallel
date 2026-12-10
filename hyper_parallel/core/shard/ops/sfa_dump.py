@@ -66,6 +66,7 @@ class _DumpState:
         self.step = None
         self.call_index = 0
         self.samples = []
+        self.observed_kv = []
         self.training_deterministic = None
 
     def set_step(self, step: Optional[int]) -> None:
@@ -74,11 +75,13 @@ class _DumpState:
             logger.warning("SFA dump rank=%s step=%s: %s/%s complete samples in %s",
                            self.rank, self.step, completed, len(self.samples), self.root)
         elif self.step in self.steps and self.rank in self.ranks:
-            logger.warning("SFA dump rank=%s step=%s: no samples; matching grad-enabled calls=%s",
-                           self.rank, self.step, self.call_index)
+            logger.warning("SFA dump rank=%s step=%s: no samples; matching grad-enabled calls=%s; "
+                           "observed key lengths=%s%s", self.rank, self.step, self.call_index,
+                           self.observed_kv, "" if self.observed_kv else " (folded SFA call not reached)")
         self.step = step
         self.call_index = 0
         self.samples = []
+        self.observed_kv = []
 
 
 def set_sfa_dump_step(step: Optional[int], deterministic: Optional[bool] = None) -> None:
@@ -147,7 +150,10 @@ def dump_sfa_call(inputs: tuple, kwargs: dict, outputs: Any, block_id: int,
     if state is None or state.step not in state.steps or state.rank not in state.ranks:
         return
     seq_dim = 0 if kwargs.get("layout_query", "BSND") == "TND" else 1
-    if inputs[1].shape[seq_dim] not in state.kv_lengths:
+    kv_length = inputs[1].shape[seq_dim]
+    if len(state.observed_kv) < 8 and kv_length not in state.observed_kv:
+        state.observed_kv.append(kv_length)
+    if kv_length not in state.kv_lengths:
         return
     output = outputs[0] if isinstance(outputs, (tuple, list)) else outputs
     # Match MindSpore FSDP's flag check to exclude no-grad forward passes.
