@@ -81,8 +81,9 @@ class _DumpState:
     def set_step(self, step: Optional[int]) -> None:
         if self.samples:
             completed = sum(sample["status"] == "complete" for sample in self.samples)
-            logger.warning("SFA dump rank=%s step=%s: %s/%s complete samples in %s",
-                           self.rank, self.step, completed, len(self.samples), self.root)
+            logger.warning("SFA dump rank=%s step=%s: %s/%s complete samples in %s "
+                           "(matching grad-enabled calls=%s)", self.rank, self.step, completed,
+                           len(self.samples), self.root, self.call_index)
         elif self.step in self.steps and self.rank in self.ranks:
             logger.warning("SFA dump rank=%s step=%s: no samples; matching grad-enabled calls=%s; "
                            "observed key lengths=%s%s", self.rank, self.step, self.call_index,
