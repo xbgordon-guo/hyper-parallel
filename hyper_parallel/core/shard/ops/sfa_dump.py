@@ -39,7 +39,7 @@ class _DumpState:
             config = json.load(source)
         if not isinstance(config, dict):
             raise ValueError("HP_SFA_DUMP_CONFIG must contain a JSON object.")
-        allowed = {"dump_path", "ranks", "steps", "kv_length", "max_samples", "call_indices"}
+        allowed = {"dump_path", "ranks", "steps", "kv_length", "kv_lengths", "max_samples", "call_indices"}
         if set(config) - allowed:
             raise ValueError(f"Unknown SFA dump options: {sorted(set(config) - allowed)}")
         for name in ("ranks", "steps", "call_indices"):
@@ -47,11 +47,15 @@ class _DumpState:
             if not isinstance(values, list) or any(type(value) is not int or value < 0 for value in values):
                 raise ValueError(f"SFA dump {name} must be a list of nonnegative integers.")
             setattr(self, name, set(values))
-        for name, default in (("kv_length", 262144), ("max_samples", 3)):
+        for name, default in (("max_samples", 3),):
             value = config.get(name, default)
             if type(value) is not int or value <= 0:
                 raise ValueError(f"SFA dump {name} must be a positive integer.")
             setattr(self, name, value)
+        kv = config.get("kv_lengths", [config.get("kv_length", 262144)])
+        if not isinstance(kv, list) or not kv or any(type(v) is not int or v <= 0 for v in kv):
+            raise ValueError("SFA dump kv_length(s) must be positive integers.")
+        self.kv_lengths = set(kv)
         dump_path = config.get("dump_path")
         if not isinstance(dump_path, str) or not Path(dump_path).is_absolute():
             raise ValueError("SFA dump dump_path must be an absolute path.")
@@ -143,7 +147,7 @@ def dump_sfa_call(inputs: tuple, kwargs: dict, outputs: Any, block_id: int,
     if state is None or state.step not in state.steps or state.rank not in state.ranks:
         return
     seq_dim = 0 if kwargs.get("layout_query", "BSND") == "TND" else 1
-    if inputs[1].shape[seq_dim] != state.kv_length:
+    if inputs[1].shape[seq_dim] not in state.kv_lengths:
         return
     output = outputs[0] if isinstance(outputs, (tuple, list)) else outputs
     # Match MindSpore FSDP's flag check to exclude no-grad forward passes.
