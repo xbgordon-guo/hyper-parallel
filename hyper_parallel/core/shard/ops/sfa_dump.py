@@ -139,6 +139,23 @@ def _save_value(directory: Path, name: str, value: Any) -> Any:
     }
 
 
+def _mark_failed(directory: Path, manifest: dict, error: Exception) -> None:
+    """Record a failed sample without interrupting training.
+
+    Args:
+        directory: Sample directory that was being written.
+        manifest: Manifest of the sample being saved.
+        error: Exception raised by the host conversion or the manifest write.
+    """
+    manifest["status"] = "save_failed"
+    manifest["error"] = f"{type(error).__name__}: {error}"
+    logger.error("SFA dump failed to save %s: %s", directory, manifest["error"])
+    try:
+        _write_manifest(directory, manifest)
+    except Exception as write_error:  # pylint: disable=broad-except
+        logger.error("SFA dump failed to write %s/manifest.json: %s", directory, write_error)
+
+
 def dump_sfa_call(inputs: tuple, kwargs: dict, outputs: Any, block_id: int,
                   seq_shard_id: int, seq_shards: int) -> None:
     """Save selected post-fold inputs/outputs and attach an identity gradient hook.
@@ -189,22 +206,29 @@ def dump_sfa_call(inputs: tuple, kwargs: dict, outputs: Any, block_id: int,
         }
         state.samples.append(manifest)
     # Device-to-host copies must not hold the process-wide state lock.
-    for name, value in zip(("query", "key", "value", "sparse_indices", "scale_value"), inputs):
-        manifest["inputs"][name] = _save_value(directory, name, value)
-    for name, value in kwargs.items():
-        manifest["kwargs"][name] = _save_value(directory, name, value)
-    for name, value in zip(("out", "softmax_max", "softmax_sum"), outputs):
-        manifest["outputs"][name] = _save_value(directory, name, value)
-    _write_manifest(directory, manifest)
+    try:
+        for name, value in zip(("query", "key", "value", "sparse_indices", "scale_value"), inputs):
+            manifest["inputs"][name] = _save_value(directory, name, value)
+        for name, value in kwargs.items():
+            manifest["kwargs"][name] = _save_value(directory, name, value)
+        for name, value in zip(("out", "softmax_max", "softmax_sum"), outputs):
+            manifest["outputs"][name] = _save_value(directory, name, value)
+        _write_manifest(directory, manifest)
+    except Exception as error:  # pylint: disable=broad-except
+        _mark_failed(directory, manifest, error)
+        return
 
     def save_dout(gradient):
         with _LOCK:
             if manifest["status"] != "awaiting_dout":
                 raise RuntimeError(f"SFA dump received multiple gradients for {directory}")
             manifest["status"] = "writing_dout"
-        manifest["dout"] = _save_value(directory, "dout", gradient)
-        manifest["status"] = "complete"
-        _write_manifest(directory, manifest)
+        try:
+            manifest["dout"] = _save_value(directory, "dout", gradient)
+            manifest["status"] = "complete"
+            _write_manifest(directory, manifest)
+        except Exception as error:  # pylint: disable=broad-except
+            _mark_failed(directory, manifest, error)
         return gradient
 
     with SkipDTensorDispatch():
