@@ -16,6 +16,7 @@
 import json
 import logging
 import os
+import shutil
 import time
 from pathlib import Path
 from threading import RLock
@@ -157,17 +158,25 @@ def _mark_failed(directory: Path, manifest: dict, error: Exception) -> None:
         logger.error("SFA dump failed to write %s/manifest.json: %s", directory, write_error)
 
 
-def dump_sfa_call(inputs: tuple, kwargs: dict, outputs: Any, block_id: int,
-                  seq_shard_id: int, seq_shards: int) -> None:
-    """Save selected post-fold inputs/outputs and attach an identity gradient hook.
+def dump_sfa_inputs(inputs: tuple, kwargs: dict, block_id: int,
+                    seq_shard_id: int, seq_shards: int) -> Optional[dict]:
+    """Save the folded inputs before the attention operator is launched.
+
+    Copying before the call is what makes a failing operator capturable: once
+    the kernel faults, every later host copy of that device fails as well.
 
     Args:
         inputs: Actual positional arguments after folding.
         kwargs: Actual keyword arguments after folding.
-        outputs: Unstitched attention output, softmax_max and softmax_sum.
         block_id: Folded block identifier.
         seq_shard_id: Sequence shard identifier.
         seq_shards: Number of sequence shards.
+
+    Returns:
+        None when the window is closed or the kv length does not match, a
+        handle without ``saved`` when this call is not selected but still has
+        to advance the call counter, and a handle carrying the directory and
+        manifest when the inputs were written.
 
     Note:
         Selected tensors are copied synchronously for collection, not timing.
@@ -175,28 +184,22 @@ def dump_sfa_call(inputs: tuple, kwargs: dict, outputs: Any, block_id: int,
     """
     state = _STATE
     if state is None or state.step not in state.steps or state.rank not in state.ranks:
-        return
+        return None
     seq_dim = 0 if kwargs.get("layout_query", "BSND") == "TND" else 1
     kv_length = inputs[1].shape[seq_dim]
     if len(state.observed_kv) < 8 and kv_length not in state.observed_kv:
         state.observed_kv.append(kv_length)
     if kv_length not in state.kv_lengths:
-        return
-    output = outputs[0] if isinstance(outputs, (tuple, list)) else outputs
-    # Match MindSpore FSDP's flag check to exclude no-grad forward passes.
-    if not getattr(output, "_requires_grad", False):
-        return
+        return None
+    if len(inputs) != 5:
+        raise ValueError("SFA dump requires five positional inputs.")
     with _LOCK:
         call_index = state.call_index
-        state.call_index += 1
         if len(state.samples) >= state.max_samples or (state.call_indices and call_index not in state.call_indices):
-            return
-        if len(inputs) != 5 or not isinstance(outputs, (tuple, list)) or len(outputs) != 3:
-            raise ValueError("SFA dump requires five positional inputs and three forward outputs.")
+            return {"saved": False}
         directory = state.root / f"step{state.step}" / f"call{call_index}_block{block_id}"
-        directory.mkdir(parents=True, exist_ok=False)
         manifest = {
-            "schema_version": 1, "status": "awaiting_dout", "rank": state.rank,
+            "schema_version": 1, "status": "inputs_writing", "rank": state.rank,
             "step": state.step, "call_index": call_index, "block_id": block_id,
             "seq_shard_id": seq_shard_id, "seq_shards": seq_shards,
             "training_deterministic": state.training_deterministic,
@@ -205,18 +208,63 @@ def dump_sfa_call(inputs: tuple, kwargs: dict, outputs: Any, block_id: int,
             "environment": {key: os.environ.get(key) for key in (
                 "MS_DEV_RUNTIME_CONF", "ASCEND_CUSTOM_OPP_PATH", "PYTHONPATH")},
         }
-        state.samples.append(manifest)
+        try:
+            directory.mkdir(parents=True, exist_ok=False)
+            # Written up front so an interrupted copy still names what it was writing.
+            _write_manifest(directory, manifest)
+        except Exception as error:  # pylint: disable=broad-except
+            logger.error("SFA dump cannot prepare %s: %s", directory, error)
+            return {"saved": False}
     # Device-to-host copies must not hold the process-wide state lock.
     try:
         for name, value in zip(("query", "key", "value", "sparse_indices", "scale_value"), inputs):
             manifest["inputs"][name] = _save_value(directory, name, value)
         for name, value in kwargs.items():
             manifest["kwargs"][name] = _save_value(directory, name, value)
-        for name, value in zip(("out", "softmax_max", "softmax_sum"), outputs):
-            manifest["outputs"][name] = _save_value(directory, name, value)
+        manifest["status"] = "inputs_saved"
         _write_manifest(directory, manifest)
     except Exception as error:  # pylint: disable=broad-except
         _mark_failed(directory, manifest, error)
+        return {"saved": False}
+    return {"saved": True, "directory": directory, "manifest": manifest}
+
+
+def dump_sfa_outputs(handle: Optional[dict], outputs: Any) -> None:
+    """Save the forward outputs and attach the dOut hook of a pre-saved sample.
+
+    Args:
+        handle: Value returned by :func:`dump_sfa_inputs`.
+        outputs: Unstitched attention output, softmax_max and softmax_sum.
+    """
+    if handle is None:
+        return
+    state = _STATE
+    output = outputs[0] if isinstance(outputs, (tuple, list)) else outputs
+    # Match MindSpore FSDP's flag check to exclude no-grad forward passes.
+    if not getattr(output, "_requires_grad", False):
+        if handle.get("saved"):
+            shutil.rmtree(handle["directory"], ignore_errors=True)
+        return
+    with _LOCK:
+        state.call_index += 1
+    if not handle.get("saved"):
+        return
+    directory, manifest = handle["directory"], handle["manifest"]
+    saved_outputs = False
+    try:
+        if not isinstance(outputs, (tuple, list)) or len(outputs) != 3:
+            raise ValueError("SFA dump requires three forward outputs.")
+        for name, value in zip(("out", "softmax_max", "softmax_sum"), outputs):
+            manifest["outputs"][name] = _save_value(directory, name, value)
+        manifest["status"] = "awaiting_dout"
+        _write_manifest(directory, manifest)
+        saved_outputs = True
+    except Exception as error:  # pylint: disable=broad-except
+        _mark_failed(directory, manifest, error)
+    # The inputs are already on disk, so the sample counts even without outputs.
+    with _LOCK:
+        state.samples.append(manifest)
+    if not saved_outputs:
         return
 
     def save_dout(gradient):
@@ -235,3 +283,22 @@ def dump_sfa_call(inputs: tuple, kwargs: dict, outputs: Any, block_id: int,
     with SkipDTensorDispatch():
         output.register_hook(save_dout)
     logger.warning("SFA dump saved forward: %s; awaiting matching dOut", directory)
+
+
+def dump_sfa_call(inputs: tuple, kwargs: dict, outputs: Any, block_id: int,
+                  seq_shard_id: int, seq_shards: int) -> None:
+    """Save inputs and outputs after the operator ran.
+
+    Kept for callers that cannot split the copy around the operator. Prefer
+    :func:`dump_sfa_inputs` before the call and :func:`dump_sfa_outputs` after
+    it, otherwise a failing operator leaves no inputs behind.
+
+    Args:
+        inputs: Actual positional arguments after folding.
+        kwargs: Actual keyword arguments after folding.
+        outputs: Unstitched attention output, softmax_max and softmax_sum.
+        block_id: Folded block identifier.
+        seq_shard_id: Sequence shard identifier.
+        seq_shards: Number of sequence shards.
+    """
+    dump_sfa_outputs(dump_sfa_inputs(inputs, kwargs, block_id, seq_shard_id, seq_shards), outputs)

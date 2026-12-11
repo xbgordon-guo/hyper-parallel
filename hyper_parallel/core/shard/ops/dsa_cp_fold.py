@@ -57,7 +57,7 @@ from typing import Any, Callable, Iterator, Optional, Sequence, Tuple
 import numpy as np
 
 from hyper_parallel.platform import get_platform
-from hyper_parallel.core.shard.ops.sfa_dump import dump_sfa_call
+from hyper_parallel.core.shard.ops.sfa_dump import dump_sfa_inputs, dump_sfa_outputs
 
 platform = get_platform()
 
@@ -731,8 +731,9 @@ def fold_sparse_flash_attention(func: Callable, seq_shard_id: int, seq_shards: i
             kw["actual_seq_lengths_query"] = q_len
             kw["actual_seq_lengths_kv"] = k_len
         call_args = (q, keys[block_id], values[block_id], topk, *rest)
+        handle = dump_sfa_inputs(call_args, kw, block_id, seq_shard_id, seq_shards)
         output = func(*call_args, **kw)
-        dump_sfa_call(call_args, kw, output, block_id, seq_shard_id, seq_shards)
+        dump_sfa_outputs(handle, output)
         return output
 
     out0 = _call(0, q0, t0, qr0)
