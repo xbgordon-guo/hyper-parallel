@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from hyper_parallel.core import vl40
 from weakref import ref
 from typing import Any
 
@@ -29,6 +30,10 @@ from hyper_parallel.distributed.expert_parallel.collectives import (
     ep_all_to_all, ep_all_to_all_async, ep_exchange_counts, ep_split_sizes,
 )
 from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
+from hyper_parallel.core.utils.communication import (
+    differentiable_all_to_all_single,
+    differentiable_all_to_all_single_async,
+)
 
 
 def _validate_slot_inputs(hidden: Tensor, ids: Tensor, weights: Tensor | None) -> None:
@@ -182,6 +187,45 @@ class EPContext:
     def combine(
         self, values: Tensor, send_splits: list[int], recv_splits: list[int], recv_inverse: Tensor,
     ) -> Tensor:
+        """Return outputs to source prepared-slot order, without weighting or reduction."""
+        options = vl40.active_options()
+        if options is not None and options.slots and self.mesh.size() > 1:
+            return self._combine_vl40(values, send_splits, recv_splits, recv_inverse)
+        return self._combine_standard(values, send_splits, recv_splits, recv_inverse)
+
+    def _combine_vl40(
+        self, values: Tensor, send_splits: list[int], recv_splits: list[int], recv_inverse: Tensor,
+    ) -> Tensor:
+        """Single-buffer combine exchange with the same restored source slots."""
+        self._validate_combine(values, send_splits, recv_splits, recv_inverse)
+        if values.shape[0]:
+            probabilities = values.new_ones((values.shape[0], 1))
+            values = moe_token_unpermute(values.contiguous(), recv_inverse.long(), probabilities)
+        asynchronous = self._overlap_ready("fc2")
+        group = self.mesh.get_group()
+        if asynchronous:
+            returned = differentiable_all_to_all_single_async(values, recv_splits, send_splits, group)
+            self._run_overlap("fc2", returned)
+        else:
+            returned = differentiable_all_to_all_single(values, recv_splits, send_splits, group)
+        vl40.stat("slots", "combine_calls")
+        return returned
+
+    def _validate_combine(self, values: Tensor, send_splits: list[int], recv_splits: list[int],
+                          recv_inverse: Tensor) -> None:
+        """Validate combine arguments shared by the standard and VL40 paths."""
+        if len(send_splits) != self.mesh.size() or len(recv_splits) != self.mesh.size():
+            raise ValueError("slot split lists must follow the current EP group's rank order")
+        if values.ndim != 2 or values.shape[0] != sum(recv_splits):
+            raise ValueError("slot output must have one row per received slot")
+        if recv_inverse.shape != (values.shape[0],) or recv_inverse.dtype != torch.int32:
+            raise ValueError("recv_inverse must have dtype int32 and one index per received slot")
+        if recv_inverse.device != values.device:
+            raise ValueError("slot outputs and recv_inverse must be on the same device")
+
+    def _combine_standard(
+        self, values: Tensor, send_splits: list[int], recv_splits: list[int], recv_inverse: Tensor,
+    ) -> Tensor:
         """Return outputs to source prepared-slot order, without weighting or reduction.
 
         Args:
@@ -230,6 +274,59 @@ class EPContext:
         return ep_split_sizes(counts), fields[::2]
 
     def dispatch(
+        self, hidden_states: Tensor, expert_ids: Tensor, routing_weights: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor | None, list[int], list[int], Tensor]:
+        """Transport prepared slots and group received rows by local expert."""
+        options = vl40.active_options()
+        if (options is not None and options.slots and self.mesh.size() > 1
+                and routing_weights is None):
+            return self._dispatch_vl40(hidden_states, expert_ids)
+        if options is not None and options.slots:
+            vl40.stat("slots", "fallback")
+        return self._dispatch_standard(hidden_states, expert_ids, routing_weights)
+
+    def _slot_counts_vl40(self, global_counts: Tensor) -> tuple[Tensor, list[int], list[int]]:
+        """Exchange per-source per-expert counts and rebuild sorted local slots."""
+        sent = global_counts.view(self.mesh.size(), self.local_experts)
+        flag = torch.zeros((self.mesh.size(), 1), dtype=global_counts.dtype, device=global_counts.device)
+        metadata = torch.cat((sent, flag), dim=1)
+        received = ep_exchange_counts(metadata, self.mesh.get_group())
+        got = received[:, :self.local_experts]
+        send = sent.sum(dim=1, dtype=torch.int32).tolist()
+        receive = got.sum(dim=1, dtype=torch.int32).tolist()
+        return got, send, receive
+
+    def _dispatch_vl40(self, hidden_states: Tensor, expert_ids: Tensor):
+        """Skip the ID exchange and rebuild sorted local slots from source counts."""
+        _validate_slot_inputs(hidden_states, expert_ids, None)
+        ids = expert_ids.to(torch.int64)
+        global_counts = ids.new_zeros(self.num_experts).scatter_add_(0, ids, torch.ones_like(ids))
+        got, send, receive = self._slot_counts_vl40(global_counts)
+        group = self.mesh.get_group()
+        asynchronous = self._overlap_ready("fc1")
+        if asynchronous:
+            hidden = differentiable_all_to_all_single_async(
+                hidden_states.contiguous(), send, receive, group,
+            )
+            self._run_overlap("fc1", hidden, None, None)
+        else:
+            hidden = differentiable_all_to_all_single(
+                hidden_states.contiguous(), send, receive, group,
+            )
+        local_counts = got.sum(0)
+        expert = torch.arange(
+            self.local_experts, device=got.device, dtype=torch.int32,
+        ).repeat(self.mesh.size())
+        local_ids = torch.repeat_interleave(expert, got.flatten(), output_size=sum(receive))
+        vl40.stat("slots", "calls")
+        if not hidden.shape[0]:
+            return hidden, local_counts, None, send, receive, local_ids.to(torch.int32)
+        hidden, _, recv_inverse = moe_token_permute(hidden.contiguous(), local_ids.view(-1, 1))
+        recv_inverse = recv_inverse.to(torch.int32)
+        vl40.stat("slots", "rows", hidden.size(0))
+        return hidden, local_counts, None, send, receive, recv_inverse
+
+    def _dispatch_standard(
         self, hidden_states: Tensor, expert_ids: Tensor, routing_weights: Tensor | None = None,
     ) -> tuple[Tensor, Tensor, Tensor | None, list[int], list[int], Tensor]:
         """Transport prepared slots and group received rows by local expert.

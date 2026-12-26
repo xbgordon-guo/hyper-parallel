@@ -54,6 +54,7 @@ from hyper_parallel.trainer.runtime.timers import configure_timers, get_timers
 from hyper_parallel.auto_parallel.auto_offload import OffloadSession
 from hyper_parallel.core.tensor_parallel import loss_parallel
 from hyper_parallel.core.utils import clip_grad_norm_
+from hyper_parallel.core import vl40
 from hyper_parallel.trainer.config import (
     OptimizerSwapConfig,
     TrainerConfig,
@@ -415,6 +416,24 @@ class BaseTrainer(Stateful, ABC):
         self.distributed_setup = create_distributed_setup_from_config(self.config)
         timers("process_groups").stop()
         normalize_distributed_setup_overrides(self.distributed_setup, self.config)
+        vl40.deactivate()
+        vl40.activate(self.config.vl40_opt)
+        self._vl40_clip_state = None
+        if self.config.vl40_opt.enabled():
+            self._vl40_clip_state = vl40.Vl40GradState(
+                clip=self.config.vl40_opt.clip, one_scale=self.config.vl40_opt.one_scale,
+                host_fastpath=self.config.vl40_opt.host_fastpath,
+            )
+            if self.config.vl40_opt.insight_gqa or self.config.vl40_opt.offset_norm:
+                from hyper_parallel.models.qwen3_5_moe.vl40_replacements import (  # pylint: disable=C0415
+                    vl40_module_requests,
+                )
+                requests = tuple(self.distributed_setup.module_replacement_requests or ())
+                self.distributed_setup.module_replacement_requests = (
+                    requests + vl40_module_requests(self.config.vl40_opt)
+                )
+                if self.distributed_setup.module_replacements is None:
+                    self.distributed_setup.module_replacements = ()
         self.mesh = self.distributed_setup.mesh_context
         self.device_mesh = self.mesh.device_mesh
         self.dp_cp_mesh = self.mesh.dp_cp_mesh
@@ -810,6 +829,88 @@ class BaseTrainer(Stateful, ABC):
                 self._pending_optimizer_swap = config.optimizer.swap
             else:
                 self.optimizer = _attach_optimizer_swap(self.optimizer, config.optimizer.swap)
+        self._configure_vl40()
+
+    def _configure_vl40(self) -> None:
+        """Install opt-in VL40 runtime state and run its local probes."""
+        options = getattr(self.config, "vl40_opt", None)
+        if options is None or not options.enabled():
+            return
+        if options.buckets:
+            from hyper_parallel.core.fully_shard.param_group import HSDPParamGroup  # pylint: disable=C0415
+            units = tensors = 0
+            for module in self.model.modules():
+                state = getattr(getattr(module, "hsdp_scheduler", None), "hsdp_state", None)
+                group = getattr(state, "param_group", None)
+                if isinstance(group, HSDPParamGroup) and getattr(group, "_vl40_buckets", False):
+                    units += 1
+                    tensors += len(group.hsdp_params)
+            if not units:
+                raise ValueError("vl40_opt.buckets selected no dense FSDP unit")
+            vl40.record_check("buckets", {"passed": True, "units": units, "tensors": tensors})
+        if options.slots:
+            from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import (  # pylint: disable=C0415
+                EPGroupedExperts,
+            )
+            modules = [m for m in self.model.modules() if isinstance(m, EPGroupedExperts)]
+            if len(modules) != 40 or any(m.ep_context.local_experts != 32 for m in modules):
+                raise ValueError("Unexpected EP topology")
+            before = vl40.feature_stats("slots")
+            check = vl40.slots_probe(modules[0])
+            vl40.restore_feature_stats("slots", before)
+            check["attached"] = len(modules)
+            vl40.record_check("slots", check)
+        if options.dense_update:
+            vl40.setup_dense_update(self)
+        if options.active_rows:
+            vl40.setup_active_rows(self)
+        if options.local_scale:
+            vl40.record_check("local_scale", vl40.local_scale_probe())
+        if options.fast_hooks:
+            params = [p for p in self.model.parameters() if hasattr(p, "_local_tensor")]
+            if any(p._backward_hooks is not p._local_tensor._backward_hooks for p in params):
+                raise ValueError("Unexpected DTensor hook dispatch")
+            from hyper_parallel.core.fully_shard.hsdp_param import ParameterHookMigrator  # pylint: disable=C0415
+            before = vl40.feature_stats("fast_hooks")
+            probe_param = torch.ones(2, requires_grad=True)
+            seen = []
+            handle = probe_param.register_hook(lambda grad: seen.append(True) or grad)
+            migrator = ParameterHookMigrator()
+            migrator._save_backward_hooks(probe_param)
+            migrator._save_backward_hooks(probe_param)
+            if len(migrator._orig_param_hooks) != 1:
+                raise ValueError("Expected a single saved hook")
+            target = torch.ones(1, requires_grad=True)
+            migrator._migrate_backward_hooks(target)
+            target.sum().backward()
+            handle.remove()
+            if seen != [True]:
+                raise ValueError("Hook migration failed")
+            vl40.restore_feature_stats("fast_hooks", before)
+            vl40.record_check("fast_hooks", {"passed": True, "params": len(params), "hook_count": len(seen)})
+        if options.clip:
+            vl40.record_check("clip", vl40.clip_probe())
+        if options.one_scale:
+            vl40.record_check("one_scale", vl40.one_scale_probe())
+        if options.insight_gqa:
+            from hyper_parallel.models.qwen3_5_moe.vl40_replacements import (  # pylint: disable=C0415
+                PreservedGatedGroupedQueryAttention, probe_gated_gqa,
+            )
+            units = [m for m in self.model.modules() if isinstance(m, PreservedGatedGroupedQueryAttention)]
+            if len(units) != 10:
+                raise ValueError(f"Expected ten replaced gated GQA blocks, got {len(units)}")
+            check = probe_gated_gqa()
+            check["attached"] = len(units)
+            vl40.record_check("insight_gqa", check)
+        if options.offset_norm:
+            from hyper_parallel.components.modules.common.rms_norm import OffsetRMSNormModule  # pylint: disable=C0415
+            from hyper_parallel.models.qwen3_5_moe.vl40_replacements import probe_offset_norm  # pylint: disable=C0415
+            norms = [m for m in self.model.modules() if isinstance(m, OffsetRMSNormModule)]
+            if len(norms) != 101:
+                raise ValueError(f"Expected 101 replaced language RMSNorms, got {len(norms)}")
+            check = probe_offset_norm()
+            check["attached"] = len(norms)
+            vl40.record_check("offset_norm", check)
 
     def _build_lr_scheduler(self) -> None:
         """Build the learning rate scheduler with the configured iteration budget."""
@@ -1444,6 +1545,33 @@ class BaseTrainer(Stateful, ABC):
         """
         if denominator is None:
             denominator = self._loss_denominator()
+        options = getattr(self.config, "vl40_opt", None)
+        state = getattr(self, "_vl40_clip_state", None)
+        one_scale_fallback = (
+            options is not None and options.one_scale and state is not None
+            and (float(self.config.training.max_grad_norm) <= 0
+                 or get_model_external_state(self.model) is not None)
+        )
+        if options is not None and options.one_scale and state is not None and not one_scale_fallback:
+            if state.pending_divisor is not None:
+                raise RuntimeError("Previous gradient divisor was not consumed")
+            state.pending_divisor = denominator
+            for name in self.loss_names:
+                if name not in loss_dict and self.graph_pipeline_enabled:
+                    continue
+                loss_dict[name] /= denominator
+            return loss / denominator
+        if one_scale_fallback and state.pending_divisor is not None:
+            raise RuntimeError("Previous gradient divisor was not consumed")
+        if (options is not None and options.dense_update and state is not None
+                and not options.one_scale):
+            plan = getattr(self, "_vl40_dense_plan", None)
+            if plan is not None and vl40.dense_normalize(plan, denominator):
+                for name in self.loss_names:
+                    if name not in loss_dict and self.graph_pipeline_enabled:
+                        continue
+                    loss_dict[name] /= denominator
+                return loss / denominator
         external = get_model_external_state(self.model)
         excluded = {id(param) for param in external.parameters.values()} if external is not None else set()
         with SkipDTensorDispatch():
@@ -1502,6 +1630,13 @@ class BaseTrainer(Stateful, ABC):
         post_clip_norm = None
         compiler = getattr(self, "graph_compiler", None)
         clip_kwargs = {"parameter_layouts": compiler.parameter_layouts} if compiler is not None else {}
+        state = getattr(self, "_vl40_clip_state", None)
+        one_scale_fallback = (
+            state is not None and state.one_scale
+            and (float(max_grad_norm) <= 0 or external is not None)
+        )
+        if state is not None and state.enabled and not one_scale_fallback:
+            clip_kwargs["vl40_state"] = state
         if self.pipeline_runtime is not None or self.graph_pipeline_enabled:
             clip_kwargs["pp_group"] = self.mesh.pp_mesh.get_group()
         if max_grad_norm > 0:

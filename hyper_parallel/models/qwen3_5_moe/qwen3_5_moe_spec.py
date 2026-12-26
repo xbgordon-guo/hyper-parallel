@@ -25,6 +25,7 @@ from hyper_parallel.models.fsdp_plan import shared_first_fsdp_plan
 from hyper_parallel.models.qwen3_5.checkpoint_mapping import export_text_checkpoint
 from hyper_parallel.models.qwen3_5.qwen3_5_spec import register_hf_rotary_buffers
 from hyper_parallel.models.registry import register_custom_model, register_model_adapter
+from hyper_parallel.core import vl40
 
 
 def _export_text_checkpoint(
@@ -143,7 +144,31 @@ def _load_validation():
 
 def _vlm_fsdp_plan(model: Any) -> list[FSDPUnitSpec]:
     """Keep patch embedding and merger in the same root precision scope as Qwen3.5."""
-    return [unit for unit in shared_first_fsdp_plan(model) if unit.role not in ("patch_embed", "merger")]
+    plan = [unit for unit in shared_first_fsdp_plan(model) if unit.role not in ("patch_embed", "merger")]
+    options = vl40.active_options()
+    if options is None or not options.layer_buckets:
+        return plan
+    # Experimental nested plan: one dense parent unit per language decoder
+    # layer, keeping every routed-expert unit as an independent child.
+    nested: list[FSDPUnitSpec] = []
+    emitted_parents: set[str] = set()
+    for unit in plan:
+        if unit.role not in ("attention", "shared_experts", "router", "experts"):
+            nested.append(unit)
+            continue
+        if ".layers." not in unit.fqn:
+            nested.append(unit)
+            continue
+        if ".mlp." in unit.fqn:
+            parent_fqn = unit.fqn.rsplit(".mlp.", 1)[0]
+        else:
+            parent_fqn = unit.fqn.rsplit(".", 1)[0]
+        if parent_fqn not in emitted_parents:
+            emitted_parents.add(parent_fqn)
+            nested.append(FSDPUnitSpec(parent_fqn, "decoder_layer", unit.scope))
+        if unit.role == "experts":
+            nested.append(unit)
+    return nested
 
 
 QWEN3_5_MOE_TEXT_SPEC = ModelAdapterSpec(

@@ -23,6 +23,7 @@ directly.
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Callable, Dict, Optional
@@ -32,6 +33,7 @@ from torch import Tensor, nn
 from torch.nn.utils.rnn import PackedSequence
 from torch.utils._pytree import tree_flatten, tree_unflatten
 
+from hyper_parallel.core import vl40
 from hyper_parallel.core.dtensor.device_mesh import DeviceMesh
 from hyper_parallel.core.fully_shard.extension import is_fsdp_local_tensor_extension
 from hyper_parallel.core.dtensor.placement_types import Placement
@@ -195,6 +197,9 @@ def profiler_record(name: str):
     Returns:
         A context manager that records the region when the profiler is active.
     """
+    options = vl40.active_options()
+    if options is not None and options.host_fastpath and not torch.autograd._profiler_enabled():
+        return nullcontext()
     return torch.profiler.record_function(name)
 
 

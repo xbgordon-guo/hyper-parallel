@@ -15,6 +15,7 @@
 """Adamw optimizer."""
 
 from typing import List
+from hyper_parallel.core import vl40
 
 import torch
 
@@ -136,20 +137,30 @@ class AdamW(torch.optim.Optimizer):
                     max_exp_avg_sqs.append(state['max_exp_avg_sq'])
 
             if params_with_grad:
-                adamw(
-                    params_with_grad,
-                    grads,
-                    exp_avgs,
-                    exp_avg_sqs,
-                    max_exp_avg_sqs,
-                    group['step'],
-                    amsgrad=amsgrad,
-                    beta1=beta1,
-                    beta2=beta2,
-                    lr=group['lr'],
-                    weight_decay=group['weight_decay'],
-                    eps=group['eps'],
-                    maximize=group['maximize']
-                )
+                plan = getattr(self, "vl40_dense_plan", None)
+                if plan is not None:
+                    vl40.dense_adamw_step(
+                        plan, adamw, params_with_grad, grads, exp_avgs, exp_avg_sqs,
+                        group['maximize'], group['step'],
+                        dict(amsgrad=amsgrad, beta1=beta1, beta2=beta2, lr=group['lr'],
+                             weight_decay=group['weight_decay'], eps=group['eps'],
+                             maximize=group['maximize']),
+                    )
+                else:
+                    adamw(
+                        params_with_grad,
+                        grads,
+                        exp_avgs,
+                        exp_avg_sqs,
+                        max_exp_avg_sqs,
+                        group['step'],
+                        amsgrad=amsgrad,
+                        beta1=beta1,
+                        beta2=beta2,
+                        lr=group['lr'],
+                        weight_decay=group['weight_decay'],
+                        eps=group['eps'],
+                        maximize=group['maximize']
+                    )
 
         return loss

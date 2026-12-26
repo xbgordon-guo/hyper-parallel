@@ -360,3 +360,42 @@ NPROC_PER_NODE=1 bash hyper_parallel/models/qwen3_5_moe/recipe/run.sh --vlm \
 - [Trainer YAML 配置说明](../../../docs/guide/trainer/yaml_config.md)
 - 实现入口：`modeling_qwen3_5_moe.py`、`qwen3_5_moe_spec.py`；回归测试在
   `tests/ut/models/qwen3_5_moe/`。
+
+## VL40 优化开关（默认关闭）
+
+`vl40_opt` 配置块把旧 VL40 实验的 11 项优化原生合入目标仓，默认全部关闭，关闭时训练路径与基线一致。可用命令行显式选择组合（`--vl40_opt.<name>=true/false`）：
+
+| 开关 | 行为 | 主要实现位置 |
+|---|---|---|
+| `buckets` | 为满足条件的稠密 FSDP 单元启用同分片组 AllGather/ReduceScatter 分桶，保持原布局与 FP32 归约 | `distributed/_builder/fsdp_adapter.py`、`core/fully_shard/param_group.py` |
+| `slots` | EP 交换按来源专家计数并重建排序槽位，单缓冲 all_to_all_single，保留输出加权与梯度 | `distributed/expert_parallel/ep_context.py` |
+| `local_scale` | 无跨卡求和的本地专家梯度直接 BF16 乘 1/8 | `core/fully_shard/hsdp_param.py` |
+| `fast_hooks` | DTensor 本地参数无反向钩子时跳过迁移，有钩子时完整迁移一次 | `core/fully_shard/hsdp_param.py` |
+| `flat_gather` | 复用零拷贝连续分片缓冲区、对齐与版本计数（新版原生能力） | `core/fully_shard/param_group.py` |
+| `dense_update` | 同桶 FP32 归约后批量转 BF16，按连续区间归一化与同超参 AdamW | `core/vl40.py`、`core/optimizer/adamw.py` |
+| `active_rows` | 独立输入嵌入按本批 token 行通信，反向恢复完整稠密梯度 | `core/vl40.py`、`core/fully_shard/hsdp_param.py` |
+| `clip` | 布局稳定且无 Partial 时缓存梯度分组，合并相邻区间，保留两次舍入 | `core/utils/clip_grad.py`、`core/vl40.py` |
+| `one_scale` | 复用 clip 分组，按归一化范数计算系数后只乘一次（与 `clip` 互斥） | `core/utils/clip_grad.py`、`core/vl40.py` |
+| `insight_gqa` | 10 个全注意力层使用 HP CP1 门控 GQA，保留原 Q/K/V 参数并动态重排单次投影 | `models/qwen3_5_moe/vl40_replacements.py` |
+| `offset_norm` | 101 个语言 RMSNorm 使用 HP OffsetRMSNorm（增益 1+weight.float()，FP32 计算） | `models/qwen3_5_moe/vl40_replacements.py` |
+| `layer_buckets` | 实验性嵌套 FSDP 方案：每个语言 decoder layer 作为稠密父单元，保留 40 个 routed experts 独立子单元；需 `buckets=true` | `models/qwen3_5_moe/qwen3_5_moe_spec.py::_vlm_fsdp_plan`、`distributed/_builder/fsdp_adapter.py` |
+| `host_fastpath` | 缓存 vl40 热点开关/计数与稳定分组，复用 AllGather copy-out 视图（带失效回退），跳过未启用 profiler 时的 record_function 开销 | `core/vl40.py`、`core/fully_shard/{param_group,hsdp_param,utils}.py`、`core/utils/clip_grad.py` |
+
+示例（在 VLM 命令末尾追加，默认关闭）：
+
+```bash
+torchrun --standalone --nproc_per_node=8 -m scripts.train_vl \
+  hyper_parallel/models/qwen3_5_moe/recipe/qwen3_5_moe_vlm.yaml \
+  --model.pretrained_model_name_or_path="$MODEL" --model.force_hf=true --model.load_base_model=false \
+  --dataset.model_assets.pretrained_model_name_or_path="$MODEL" --dataset.data_path="$DATA" \
+  --dataset.data_config.max_seq_len=4096 --training.max_steps=100 \
+  --training.global_batch_size=8 --training.micro_batch_size=1 \
+  --accelerator.tp_size=1 --accelerator.cp_size=1 --accelerator.pp_size=1 --accelerator.ep_size=8 \
+  --fsdp_config.dp_shard_size=8 --fsdp_config.edp_shard_size=1 \
+  --vl40_opt.buckets=true --vl40_opt.slots=true --vl40_opt.local_scale=true \
+  --vl40_opt.fast_hooks=true --vl40_opt.flat_gather=true --vl40_opt.dense_update=true \
+  --vl40_opt.active_rows=true --vl40_opt.one_scale=true \
+  --vl40_opt.insight_gqa=true --vl40_opt.offset_norm=true
+```
+
+兼容性与回退：不满足条件的参数/单元走原慢路径并计入 `core/vl40.py` 的命中/回退计数；`slots` 仅对输出加权路由生效，带 `routing_weights` 的 `before_fc2` 路由回退；`clip`/`one_scale` 在出现 Partial 或布局变化时重建分组；`insight_gqa`/`offset_norm` 只替换语言模型对应模块并保留原参数身份与初始化；`one_scale` 在 `max_grad_norm<=0` 或存在 external state 时退回原始逐梯度归一化，避免残留挂起分母；`host_fastpath` 的 copy-out 视图缓存会校验每个参数缓冲区身份，失效时重建缓存。运行探测与局部测试见 `tests/ut/models/qwen3_5_moe/test_vl40_opt.py`；正式实测证据保存在任务运行目录的 `RESULT.md` 与 `RESULT_60.md`。

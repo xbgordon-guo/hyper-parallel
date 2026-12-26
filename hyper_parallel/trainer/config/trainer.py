@@ -49,6 +49,7 @@ from hyper_parallel.trainer.config.training import (
     ProfilingConfig,
     TrainingConfig,
 )
+from hyper_parallel.trainer.config.vl40 import Vl40OptConfig
 
 
 @dataclass
@@ -97,6 +98,7 @@ class TrainerConfig:
     peft: Optional[Any] = None
     ops: dict[str, str] = field(default_factory=dict)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
+    vl40_opt: Vl40OptConfig = field(default_factory=Vl40OptConfig)
 
     def _validate_auto_offload(self) -> None:
         """Validate offload combinations with compilation, PP, and activation swapping."""

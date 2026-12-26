@@ -19,6 +19,7 @@
 # pylint: disable=W0212
 from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, cast
+from hyper_parallel.core import vl40
 
 import torch
 import torch.distributed as dist
@@ -106,9 +107,17 @@ class ParameterHookMigrator:
         """Initialize hook storage shared by sharded and unsharded parameter views."""
         self._orig_param_hooks: List[Callable] = []
         self._saved_hook_ids: set[int] = set()
+        options = vl40.active_options()
+        self._fast_hooks = bool(options is not None and options.fast_hooks)
+        self._counts = vl40.feature_counter("fast_hooks") if self._fast_hooks else None
 
     def _save_backward_hooks(self, param: nn.Parameter) -> None:
         """Save backward hooks from a parameter, deduplicated by hook identity."""
+        if self._fast_hooks:
+            if isinstance(param, DTensor) and param._local_tensor._backward_hooks is None:
+                self._counts["calls"] += 1
+                return
+            self._counts["fallback"] += 1
         if not hasattr(param, "_backward_hooks") or param._backward_hooks is None:
             return
 
@@ -1145,6 +1154,20 @@ class HSDPParamV2:
             torch._C._swap_tensor_impl(self.sharded_param, local_tensor_data)  # pylint: disable=W0212
 
     @torch.no_grad()
+    def populate_active_rows(self, ids: torch.Tensor) -> None:
+        """Materialize only rows selected by the current batch into the lookup buffer."""
+        if getattr(self, "_vl40_pending_rows", None) is not None:
+            raise RuntimeError("Expected a single lookup per update on the materialized leaf")
+        group = self.mesh_info.shard_process_group
+        rows = vl40.active_rows_layout(ids, self.sharded_size[0], group)
+        shard = self._sharded_param_data.view(self.sharded_size)
+        output = self.unsharded_param_buffers[0].view(self._orig_size)
+        vl40.active_rows_materialize(shard, output, rows, group)
+        self._vl40_pending_rows = rows
+        vl40.stat("active_rows", "calls")
+        vl40.stat("active_rows", "rows", rows[1].numel())
+
+    @torch.no_grad()
     def _get_unsharded_param_data(self, async_op: bool = False) -> None:
         """
         Perform all-gather to get unsharded parameter data.
@@ -1155,6 +1178,22 @@ class HSDPParamV2:
         The output buffer and optional asynchronous handle are stored in the
         parameter communication context.
         """
+        options = vl40.active_options()
+        if getattr(self, "_vl40_active_rows", False) and options is not None and options.active_rows:
+            self.init_unsharded_param_buffers(
+                [self.sharded_size.numel()],
+                [self.sharded_param.dtype],
+                self.shard_world_size,
+                self.device,
+            )
+            self.alloc_unsharded_param_buffers()
+            buffer = self.unsharded_param_buffers[0]
+            with torch.autograd._unsafe_preserve_version_counter(buffer):
+                buffer.zero_()
+            self.allgather_comm_ctx.allgather_output = None
+            self.allgather_comm_ctx.allgather_handle = None
+            vl40.stat("active_rows", "buffers")
+            return
         all_gather_input = self.all_gather_inputs[0]
 
         if self.shard_world_size <= 1 or self.mesh_info.shard_process_group is None:
@@ -1254,6 +1293,44 @@ class HSDPParamV2:
             or self.reduce_scatter_comm_ctx.reduce_scatter_output is not None
         ):
             raise RuntimeError("Consume the previous ReduceScatter before reusing its communication slot")
+        options = vl40.active_options()
+        if getattr(self, "_vl40_active_rows", False) and options is not None and options.active_rows:
+            grad = self.unsharded_grad_data
+            pending = getattr(self, "_vl40_pending_rows", None)
+            if (not async_op or output_buffer is not None or self.unsharded_accumulated_grad is not None
+                    or grad.dtype != torch.bfloat16 or self.reduce_dtype != torch.float32
+                    or tuple(grad.shape) != tuple(self._orig_size) or pending is None):
+                raise RuntimeError("Unexpected input embedding reduction")
+            group = self.mesh_info.shard_process_group
+            work = vl40.ActiveRowsReduce(grad, pending, self.gradient_scaling_factor, reduce_op, group)
+            self._vl40_pending_rows = None
+            self.unsharded_param.grad = None
+            self._grad = work.send
+            self.reduce_scatter_comm_ctx.reduce_scatter_output = work.output.view(-1)
+            self.reduce_scatter_comm_ctx.reduce_scatter_handle = work
+            vl40.stat("active_rows", "reduced")
+            return
+        if (options is not None and options.local_scale
+                and self.shard_world_size == 1 and self.replicate_world_size == 1
+                and not self.apply_grad_on_fp32_main_grad and self.orig_dtype == torch.bfloat16
+                and self.reduce_dtype == torch.float32 and self.gradient_scaling_factor == 0.125
+                and output_buffer is None and self.unsharded_accumulated_grad is None
+                and self.unsharded_param.grad is not None):
+            grad = self.unsharded_grad_data
+            if grad.dtype == torch.bfloat16 and tuple(grad.shape) in ((32, 1024, 2048), (32, 2048, 512)):
+                ctx = self.reduce_scatter_comm_ctx
+                if ctx.reduce_scatter_handle is not None or ctx.reduce_scatter_output is not None:
+                    raise ValueError("Outstanding local gradient")
+                ctx.reduce_scatter_output = grad.contiguous().mul(0.125).view(-1)
+                self.unsharded_param.grad = None
+                self._grad = None
+                vl40.stat("local_scale", "calls")
+                vl40.stat("local_scale", "elements", grad.numel())
+                return
+            vl40.stat("local_scale", "fallback")
+        elif (options is not None and options.local_scale
+              and self.shard_world_size == 1 and self.replicate_world_size == 1):
+            vl40.stat("local_scale", "fallback")
         if self.unsharded_accumulated_grad is not None:
             self._grad = self.unsharded_accumulated_grad_data
             self.unsharded_accumulated_grad = None

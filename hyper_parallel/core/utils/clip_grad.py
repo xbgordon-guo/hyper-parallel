@@ -49,6 +49,7 @@ import torch
 import torch.distributed as dist
 
 from hyper_parallel.core.dtensor.placement_types import Partial
+from hyper_parallel.core import vl40 as _vl40
 
 if TYPE_CHECKING:
     from hyper_parallel.core.dtensor.layout import Layout
@@ -470,11 +471,20 @@ def _per_tensor_norms(
     grads: List[torch.Tensor],
     norm_type: float,
     device: torch.device,
+    fast: bool = False,
 ) -> List[torch.Tensor]:
     """Return per-tensor norms as a list of scalar tensors on *device*."""
     if not grads:
         return []
 
+    if fast and _has_foreach_support is not None and hasattr(torch, "_foreach_norm"):
+        dev, dtype = grads[0].device, grads[0].dtype
+        if all(grad.device == dev and grad.dtype == dtype for grad in grads):
+            try:
+                per_norms = torch._foreach_norm(grads, norm_type)  # pylint: disable=W0212
+                return [norm.to(device=device) for norm in per_norms]
+            except RuntimeError:
+                pass
     if _group_tensors_by_device_and_dtype is None or not hasattr(torch, "_foreach_norm"):
         return [
             torch.linalg.vector_norm(g.detach(), norm_type).to(device=device)
@@ -577,6 +587,8 @@ def _get_total_norm(
     device: torch.device,
     norm_grads: List[torch.Tensor],
     key_per_grad: List[_GradGroupKey],
+    reduction_cache: Optional[Dict[str, Any]] = None,
+    fast_norms: bool = False,
 ) -> torch.Tensor:
     """Compute total gradient norm with per-group all-reduce.
 
@@ -604,6 +616,7 @@ def _get_total_norm(
     total_p = _total_norm_fsdp2_aligned(
         grad_groups, norm_type, mesh_cache, device,
         norm_grads, key_per_grad,
+        reduction_cache=reduction_cache, fast_norms=fast_norms,
     )
     return total_p ** (1.0 / norm_type)
 
@@ -708,7 +721,7 @@ def _reduction_signature(grad_groups, mesh_cache):
 
 
 def _total_norm_fsdp2_aligned(grad_groups, norm_type, mesh_cache, device,
-                              norm_grads, key_per_grad):
+                              norm_grads, key_per_grad, reduction_cache=None, fast_norms=False):
     """FSDP2-aligned norm for finite p-norms.
 
     Grads are bucketed by the *process group* they reduce over (see
@@ -741,9 +754,16 @@ def _total_norm_fsdp2_aligned(grad_groups, norm_type, mesh_cache, device,
 
     Returns the global sum of p-th powers (caller takes p-th root).
     """
-    key_to_sig, sig_groups, sig_order = _reduction_signature(
-        grad_groups, mesh_cache,
-    )
+    cache_key = tuple(grad_groups.keys())
+    if reduction_cache is not None and reduction_cache.get("key") == cache_key:
+        key_to_sig, sig_groups, sig_order = reduction_cache["value"]
+    else:
+        key_to_sig, sig_groups, sig_order = _reduction_signature(
+            grad_groups, mesh_cache,
+        )
+        if reduction_cache is not None:
+            reduction_cache["key"] = cache_key
+            reduction_cache["value"] = (key_to_sig, sig_groups, sig_order)
 
     # Bucket norms by reduction signature, preserving global parameter order.
     sig_grads: Dict[Tuple, List[torch.Tensor]] = {sig: [] for sig in sig_order}
@@ -754,7 +774,7 @@ def _total_norm_fsdp2_aligned(grad_groups, norm_type, mesh_cache, device,
     for sig in sig_order:
         grads = sig_grads[sig]
         if grads:
-            norms = _per_tensor_norms(grads, norm_type, device)
+            norms = _per_tensor_norms(grads, norm_type, device, fast=fast_norms)
             local_p = torch.linalg.vector_norm(
                 torch.stack(norms).to(torch.float32), norm_type,
             ) ** norm_type
@@ -1087,6 +1107,7 @@ def clip_grad_norm_(
     *,
     parameter_layouts: Optional[Mapping[torch.nn.Parameter, "Layout"]] = None,
     pp_group: Optional[Any] = None,
+    vl40_state: Optional[Any] = None,
 ) -> torch.Tensor:
     """Compute and clip gradient norm for distributed models.
 
@@ -1141,19 +1162,32 @@ def clip_grad_norm_(
         if foreach is None:
             foreach = False
 
-    (
-        grad_groups, all_grads, norm_grads, key_per_grad,
-        mesh_cache, device, has_dtensor_grad,
-    ) = (_build_grad_groups(params) if parameter_layouts is None
-         else _build_grad_groups(params, parameter_layouts))
+    if vl40_state is not None and vl40_state.enabled:
+        (
+            grad_groups, all_grads, norm_grads, key_per_grad,
+            mesh_cache, device, has_dtensor_grad,
+        ) = _vl40.cached_grad_groups(
+            vl40_state, params, parameter_layouts, __import__(__name__, fromlist=["_"]),
+        )
+    else:
+        (
+            grad_groups, all_grads, norm_grads, key_per_grad,
+            mesh_cache, device, has_dtensor_grad,
+        ) = (_build_grad_groups(params) if parameter_layouts is None
+             else _build_grad_groups(params, parameter_layouts))
 
     # -- Norm + clip (all ranks participate) --------------------------------
     # _compute_local_norm returns identity elements for empty groups,
     # so the subsequent all-reduce is safe and semantically neutral.
+    fast_path = vl40_state is not None and getattr(vl40_state, "host_fastpath", False)
     total_norm = _get_total_norm(
         grad_groups, norm_type, mesh_cache, device,
         norm_grads, key_per_grad,
+        reduction_cache=vl40_state.sig_cache if fast_path else None,
+        fast_norms=fast_path,
     )
+    if vl40_state is not None and vl40_state.one_scale:
+        total_norm = _vl40.normalized_total_norm(vl40_state, total_norm)
 
     if pp_group is not None:
         total_norm = _reduce_pipeline_norm(total_norm, norm_type, pp_group)
@@ -1164,9 +1198,21 @@ def clip_grad_norm_(
     if all_grads:
         # Disable foreach for dtensor-backed grads to avoid dispatch issues.
         effective_foreach = False if has_dtensor_grad and foreach is None else foreach
-        _clip_grads_with_norm_(
-            all_grads, max_norm, total_norm, effective_foreach,
-        )
+        if vl40_state is not None and vl40_state.one_scale:
+            if pp_group is not None:
+                raise ValueError("vl40_opt.one_scale does not support pipeline-parallel norm reduction")
+            divisor = vl40_state.pending_divisor
+            if divisor is None:
+                raise RuntimeError("one_scale requires loss_normalize to provide the divisor first")
+            _vl40.one_scale_writeback(all_grads, max_norm, total_norm, divisor)
+            vl40_state.pending_divisor = None
+        elif vl40_state is not None and vl40_state.clip:
+            _vl40.clip_with_spans(all_grads, _clip_grads_with_norm_, max_norm, total_norm,
+                                  effective_foreach)
+        else:
+            _clip_grads_with_norm_(
+                all_grads, max_norm, total_norm, effective_foreach,
+            )
 
     # Promote return dtype to match gradient dtypes (FSDP1 convention).
     # When this rank has no gradients, return in the default FP32 dtype

@@ -38,6 +38,7 @@ from torch.nn import Parameter as ParameterClass
 from hyper_parallel.components.modules.module_family import collect_family_modules
 import hyper_parallel.core.fully_shard.utils as fully_shard_utils
 from hyper_parallel import DeviceMesh, HSDPModule, fully_shard
+from hyper_parallel.core import vl40
 from hyper_parallel.core.fully_shard.hsdp_utils import get_managed_modules_parameters
 from hyper_parallel.distributed._builder.source_shard import (
     SourceShardInfoByFQN,  # pylint: disable=unused-import
@@ -374,6 +375,30 @@ class FSDP2Manager:
         return fsdp_sublayer_kwargs, fsdp_root_kwargs
 
     @staticmethod
+    def _vl40_dense_eligible(params: Sequence[ParameterClass]) -> bool:
+        """Return whether a dense unit matches the historical bucket selection."""
+        from hyper_parallel.core.dtensor.dtensor import DTensor  # pylint: disable=C0415
+
+        if len(params) < 3:
+            return False
+        for parameter in params:
+            if isinstance(parameter, DTensor) or parameter.numel() <= 0:
+                return False
+            if (parameter.numel() + 7) // 8 > 16 * 1024 * 1024:
+                return False
+        return True
+
+    @staticmethod
+    def _mark_vl40_group(module: ModuleClass) -> None:
+        """Mark a newly fused group for hit counters."""
+        state = getattr(getattr(module, "hsdp_scheduler", None), "hsdp_state", None)
+        group = getattr(state, "param_group", None)
+        if group is not None:
+            group._vl40_buckets = True  # pylint: disable=W0212
+            vl40.stat("buckets", "units")
+            vl40.stat("buckets", "tensors", len(group.hsdp_params))
+
+    @staticmethod
     def _find_transformer_block_modules(
         model: ModuleClass,
     ) -> tuple[list[_WrapModuleInfo], set[int]]:
@@ -696,6 +721,7 @@ class FSDP2Manager:
         fusion_units: set[str] | None = None,
     ) -> int:
         """Apply FSDP to child units and return the gradient-scaled count."""
+        options = vl40.active_options()
         gradient_scaled_units = 0
         wrapping_order = sorted(
             wrap_modules, key=lambda wrap_module: wrap_module.fqn.count("."), reverse=True
@@ -719,6 +745,18 @@ class FSDP2Manager:
                 fsdp_sublayer_kwargs = _resolve_unit_comm_kwargs(
                     fsdp_sublayer_kwargs, selected=wrap_module.fqn in fusion_units,
                 )
+            vl40_selected = False
+            if (options is not None and options.buckets and domain == "dense"
+                    and not (fusion_units and wrap_module.fqn in fusion_units)):
+                # Select after deeper nested units have been wrapped so a parent
+                # layer only sees the dense parameters it actually manages.
+                managed_params = get_managed_modules_parameters((wrap_module.module,), ignored_params)
+                vl40_selected = self._vl40_dense_eligible(managed_params)
+            if vl40_selected:
+                fsdp_sublayer_kwargs = dict(
+                    fsdp_sublayer_kwargs, comm_fusion=True,
+                    comm_fusion_zero_copy=bool(options is not None and options.flat_gather),
+                )
             fully_shard(  # pylint: disable=unexpected-keyword-arg
                 wrap_module.module,
                 source_shard_infos=_source_infos_for_fully_shard(managed_source_info),
@@ -728,6 +766,8 @@ class FSDP2Manager:
                 ignored_params=ignored_params,
                 **fsdp_sublayer_kwargs,
             )
+            if vl40_selected:
+                self._mark_vl40_group(wrap_module.module)
             if self._configure_source_layout_gradient_scaling(wrap_module.module, managed_source_info):
                 gradient_scaled_units += 1
         return gradient_scaled_units
@@ -757,6 +797,16 @@ class FSDP2Manager:
             ))
         if fusion_selected:
             dense_root_kwargs = _resolve_unit_comm_kwargs(dense_root_kwargs, selected=True)
+        options = vl40.active_options()
+        vl40_root_selected = False
+        if options is not None and options.buckets and not fusion_selected:
+            root_params = get_managed_modules_parameters((model,), ignored_params)
+            if self._vl40_dense_eligible(root_params):
+                vl40_root_selected = True
+                dense_root_kwargs = dict(
+                    dense_root_kwargs, comm_fusion=True,
+                    comm_fusion_zero_copy=bool(options.flat_gather),
+                )
         fully_shard(  # pylint: disable=unexpected-keyword-arg
             model,
             source_shard_infos=_source_infos_for_fully_shard(root_source_info),
@@ -766,6 +816,8 @@ class FSDP2Manager:
             ignored_params=ignored_params,
             **dense_root_kwargs,
         )
+        if vl40_root_selected:
+            self._mark_vl40_group(model)
         return int(self._configure_source_layout_gradient_scaling(model, root_source_info))
 
     def _log_gradient_scaling(self, gradient_scaled_units: int) -> None:
@@ -823,6 +875,7 @@ class FSDP2Manager:
 
         wrap_modules = self._find_wrap_modules(model, metadata_by_parameter)
         fusion_units = _resolve_comm_fusion_units(self.config.comm_fusion_modules, wrap_modules)
+        options = vl40.active_options()
         reduce_comm_interval = self.config.reduce_comm_interval
         if (fusion_units or reduce_comm_interval is not None) and is_device_runtime_simulated():
             raise ValueError("FSDP comm_fusion_modules and reduce_comm_interval require eager device execution")
